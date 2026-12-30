@@ -68,6 +68,7 @@ workflows:
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
               <application android:label="@string/app_name" android:allowBackup="false"
                   android:theme="@android:style/Theme.Material.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true"
@@ -109,49 +110,102 @@ workflows:
           import android.accessibilityservice.AccessibilityService
           import android.accessibilityservice.GestureDescription
           import android.app.*
+          import android.content.Context
           import android.content.Intent
+          import android.content.pm.PackageManager
           import android.content.pm.ServiceInfo
-          import android.graphics.Bitmap
-          import android.graphics.Path
-          import android.graphics.PixelFormat
+          import android.graphics.*
           import android.hardware.display.DisplayManager
           import android.hardware.display.VirtualDisplay
           import android.media.Image
           import android.media.ImageReader
           import android.media.projection.MediaProjection
           import android.media.projection.MediaProjectionManager
+          import android.net.Uri
           import android.os.*
+          import android.provider.Settings
           import android.util.DisplayMetrics
           import android.util.Log
-          import android.view.WindowManager
+          import android.view.*
           import android.view.accessibility.AccessibilityEvent
-          import android.widget.Button
+          import android.widget.*
           import kotlin.math.*
 
           class MainActivity : Activity() {
-              companion object { const val REQ = 1001 }
+              companion object { const val REQ_PROJ = 1001 }
+              private lateinit var statusTv: TextView
 
               override fun onCreate(savedInstanceState: Bundle?) {
                   super.onCreate(savedInstanceState)
-                  val btn = Button(this).apply {
-                      text = "START (grant screen capture)"
+                  val ll = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 80, 48, 48)
+                  }
+                  statusTv = TextView(this).apply { textSize = 16f }
+                  ll.addView(statusTv)
+                  ll.addView(Button(this).apply {
+                      text = "1. Overlay permission"
                       setOnClickListener {
-                          val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                          startActivityForResult(mpm.createScreenCaptureIntent(), REQ)
+                          if (!Settings.canDrawOverlays(this@MainActivity)) {
+                              startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                                  Uri.parse("package:$packageName")))
+                          }
+                      }
+                  })
+                  ll.addView(Button(this).apply {
+                      text = "2. Accessibility service"
+                      setOnClickListener {
+                          startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                      }
+                  })
+                  ll.addView(Button(this).apply {
+                      text = "3. START (screen capture)"
+                      setOnClickListener { requestProjection() }
+                  })
+                  setContentView(ll)
+                  if (Build.VERSION.SDK_INT >= 33) {
+                      if (checkSelfPermission("android.permission.POST_NOTIFICATIONS") != PackageManager.PERMISSION_GRANTED) {
+                          requestPermissions(arrayOf("android.permission.POST_NOTIFICATIONS"), 2002)
                       }
                   }
-                  setContentView(btn)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  val ov = if (Settings.canDrawOverlays(this)) "OK" else "OFF"
+                  val ac = if (isAccessibilityEnabled()) "OK" else "OFF"
+                  statusTv.text = "Overlay: $ov | Accessibility: $ac"
+              }
+
+              private fun isAccessibilityEnabled(): Boolean {
+                  val s = Settings.Secure.getString(contentResolver, Settings.Secure.ENABLED_ACCESSIBILITY_SERVICES) ?: return false
+                  val a = packageName + "/" + S2Accessibility::class.java.name
+                  val b = packageName + "/." + S2Accessibility::class.java.simpleName
+                  return s.contains(a) || s.contains(b)
+              }
+
+              private fun requestProjection() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      Toast.makeText(this, "Grant overlay permission first", Toast.LENGTH_SHORT).show()
+                      return
+                  }
+                  if (!isAccessibilityEnabled()) {
+                      Toast.makeText(this, "Accessibility is OFF - aim/trigger won't work", Toast.LENGTH_LONG).show()
+                  }
+                  val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  @Suppress("DEPRECATION")
+                  startActivityForResult(mpm.createScreenCaptureIntent(), REQ_PROJ)
               }
 
               @Deprecated("Deprecated in Java")
               override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
                   super.onActivityResult(requestCode, resultCode, data)
-                  if (requestCode == REQ && resultCode == RESULT_OK && data != null) {
-                      val intent = Intent(this, OverlayService::class.java).apply {
+                  if (requestCode == REQ_PROJ && resultCode == RESULT_OK && data != null) {
+                      val i = Intent(this, OverlayService::class.java).apply {
                           putExtra("rc", resultCode)
                           putExtra("data", data)
                       }
-                      startForegroundService(intent)
+                      startForegroundService(i)
                   }
               }
           }
@@ -167,10 +221,23 @@ workflows:
 
               fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
                   val path = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
-                  val gesture = GestureDescription.Builder()
-                      .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
-                      .build()
-                  dispatchGesture(gesture, null, null)
+                  dispatch(path, durationMs)
+              }
+
+              fun tap(x: Float, y: Float, durationMs: Long) {
+                  val path = Path().apply { moveTo(x, y); lineTo(x + 1f, y) }
+                  dispatch(path, durationMs)
+              }
+
+              private fun dispatch(path: Path, durationMs: Long) {
+                  try {
+                      val g = GestureDescription.Builder()
+                          .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
+                          .build()
+                      dispatchGesture(g, null, null)
+                  } catch (e: Exception) {
+                      Log.e("S2Vision", "gesture error", e)
+                  }
               }
           }
 
@@ -179,18 +246,24 @@ workflows:
                   private const val TAG = "S2Vision"
                   private const val CHANNEL_ID = "s2v"
                   private const val NOTIF_ID = 1
+                  private const val PROCESS_W = 320
+                  private const val PROCESS_H = 180
+                  private const val MIN_CLUSTER = 25
+                  private const val PROCESS_INTERVAL_MS = 60L
+                  private const val AIM_INTERVAL_MS = 70L
+                  private const val AIM_SWIPE_MS = 45L
+                  private const val TRIGGER_INTERVAL_MS = 140L
+                  private const val FIRE_X_RATIO = 0.88f
+                  private const val FIRE_Y_RATIO = 0.75f
               }
 
-              private val PROCESS_W = 320
-              private val PROCESS_H = 180
-              private val MIN_CLUSTER = 25
-              private val AIM_ENABLED = true
-              private val AIM_HEAD = true
-              private val AIM_INTERVAL_MS = 80L
-              private val AIM_SWIPE_MS = 60L
-              private val AIM_SENSITIVITY = 0.35f
-              private val AIM_FOV = 0.4f
-              private val HEAD_RATIO = 0.20f
+              @Volatile private var cfgAim = true
+              @Volatile private var cfgTrigger = false
+              @Volatile private var cfgEsp = true
+              @Volatile private var cfgHead = true
+              @Volatile private var cfgSens = 0.35f
+              @Volatile private var cfgFov = 0.40f
+              @Volatile private var cfgHeadRatio = 0.20f
 
               private var projection: MediaProjection? = null
               private var virtualDisplay: VirtualDisplay? = null
@@ -198,8 +271,29 @@ workflows:
               private var screenW = 0
               private var screenH = 0
               private var densityDpi = 0
-              private val handler = Handler(Looper.getMainLooper())
-              private var lastAim = 0L
+              private val mainHandler = Handler(Looper.getMainLooper())
+              private var processingThread: HandlerThread? = null
+              private var processingHandler: Handler? = null
+              private var lastProcessTime = 0L
+              private var lastAimTime = 0L
+              private var lastTriggerTime = 0L
+              @Volatile private var lastBoxes: List<SBox> = emptyList()
+              private var wm: WindowManager? = null
+              private var espView: EspView? = null
+              private var iconView: View? = null
+              private var iconParams: WindowManager.LayoutParams? = null
+              private var menuView: View? = null
+              private var menuVisible = false
+
+              private val pxBuf = IntArray(PROCESS_W * PROCESS_H)
+              private val visitedBuf = BooleanArray(PROCESS_W * PROCESS_H)
+              private val stackBuf = IntArray(PROCESS_W * PROCESS_H)
+
+              override fun onCreate() {
+                  super.onCreate()
+                  processingThread = HandlerThread("s2proc").apply { start() }
+                  processingHandler = Handler(processingThread!!.looper)
+              }
 
               override fun onBind(intent: Intent?): IBinder? = null
 
@@ -210,41 +304,39 @@ workflows:
                   if (rc != -1 && data != null) {
                       startFgs()
                       initProjection(rc, data)
+                  } else {
+                      stopSelf()
                   }
                   return START_STICKY
               }
 
               private fun startFgs() {
                   val nm = getSystemService(NOTIFICATION_SERVICE) as NotificationManager
-                  if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                      nm.createNotificationChannel(
-                          NotificationChannel(CHANNEL_ID, "S2Vision", NotificationManager.IMPORTANCE_LOW)
-                      )
-                      val n = Notification.Builder(this, CHANNEL_ID)
-                          .setContentTitle("S2Vision").setContentText("running")
-                          .setSmallIcon(android.R.drawable.ic_menu_view).build()
-                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                          startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
-                      } else startForeground(NOTIF_ID, n)
+                  val channel = NotificationChannel(CHANNEL_ID, "S2Vision", NotificationManager.IMPORTANCE_LOW)
+                  nm.createNotificationChannel(channel)
+                  val n = Notification.Builder(this, CHANNEL_ID)
+                      .setContentTitle("S2Vision")
+                      .setContentText("running")
+                      .setSmallIcon(android.R.drawable.ic_menu_view)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29) {
+                      startForeground(NOTIF_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION)
+                  } else {
+                      startForeground(NOTIF_ID, n)
                   }
               }
 
               private fun initProjection(rc: Int, data: Intent) {
                   val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                   projection = mpm.getMediaProjection(rc, data)
-
                   projection?.registerCallback(object : MediaProjection.Callback() {
-                      override fun onStop() {
-                          virtualDisplay?.release()
-                          imageReader?.close()
-                          stopSelf()
-                      }
-                  }, handler)
+                      override fun onStop() { stopSelf() }
+                  }, mainHandler)
 
-                  val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  val wmngr = getSystemService(WINDOW_SERVICE) as WindowManager
                   val dm = DisplayMetrics()
                   @Suppress("DEPRECATION")
-                  wm.defaultDisplay.getRealMetrics(dm)
+                  wmngr.defaultDisplay.getRealMetrics(dm)
                   screenW = dm.widthPixels
                   screenH = dm.heightPixels
                   densityDpi = dm.densityDpi
@@ -252,116 +344,365 @@ workflows:
                   imageReader = ImageReader.newInstance(screenW, screenH, PixelFormat.RGBA_8888, 2)
                   imageReader?.setOnImageAvailableListener({ r ->
                       val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
-                      try { handleFrame(img) } catch (e: Exception) { Log.e(TAG, "err", e) }
+                      try { handleFrame(img) } catch (e: Exception) { Log.e(TAG, "frame err", e) }
                       img.close()
-                  }, handler)
+                  }, processingHandler)
 
                   virtualDisplay = projection?.createVirtualDisplay(
                       "S2Vision", screenW, screenH, densityDpi,
                       DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                      imageReader?.surface, null, handler
+                      imageReader?.surface, null, mainHandler
                   )
+                  mainHandler.post { addOverlays() }
+              }
+
+              private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+              private fun addOverlays() {
+                  if (!Settings.canDrawOverlays(this)) {
+                      Log.e(TAG, "no overlay permission")
+                      stopSelf()
+                      return
+                  }
+                  val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                  this.wm = wm
+
+                  val ev = EspView(this)
+                  val elp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.MATCH_PARENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                      WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+                      WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  try { wm.addView(ev, elp); espView = ev } catch (e: Exception) { Log.e(TAG, "add esp", e) }
+
+                  val size = dp(56)
+                  val iv = TextView(this).apply {
+                      text = "S2"
+                      setTextColor(Color.WHITE)
+                      textSize = 14f
+                      gravity = Gravity.CENTER
+                      background = GradientDrawable().apply {
+                          shape = GradientDrawable.OVAL
+                          setColor(0xDD111111.toInt())
+                          setStroke(dp(3), 0xFF00FF66.toInt())
+                      }
+                  }
+                  val lp = WindowManager.LayoutParams(
+                      size, size,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  lp.x = dp(20)
+                  lp.y = dp(160)
+                  iconParams = lp
+
+                  var downX = 0f; var downY = 0f
+                  var startX = 0; var startY = 0
+                  var moved = false
+                  iv.setOnTouchListener { v, e ->
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              downX = e.rawX; downY = e.rawY
+                              startX = lp.x; startY = lp.y
+                              moved = false
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = e.rawX - downX
+                              val dy = e.rawY - downY
+                              if (abs(dx) > dp(6) || abs(dy) > dp(6)) moved = true
+                              lp.x = startX + dx.toInt()
+                              lp.y = startY + dy.toInt()
+                              try { wm.updateViewLayout(v, lp) } catch (_: Exception) {}
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              if (!moved) toggleMenu()
+                              true
+                          }
+                          else -> true
+                      }
+                  }
+                  try { wm.addView(iv, lp); iconView = iv } catch (e: Exception) { Log.e(TAG, "add icon", e) }
+              }
+
+              private fun toggleMenu() {
+                  val wm = wm ?: return
+                  if (menuVisible) {
+                      menuView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
+                      menuView = null
+                      menuVisible = false
+                      return
+                  }
+                  val m = buildMenu()
+                  val lp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  lp.x = dp(20)
+                  lp.y = dp(40)
+                  try {
+                      wm.addView(m, lp)
+                      menuView = m
+                      menuVisible = true
+                  } catch (e: Exception) {
+                      Log.e(TAG, "menu", e)
+                  }
+              }
+
+              private fun buildMenu(): View {
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(14), dp(10), dp(14), dp(10))
+                      background = GradientDrawable().apply {
+                          shape = GradientDrawable.RECTANGLE
+                          cornerRadius = dp(16).toFloat()
+                          setColor(0xE6111111.toInt())
+                          setStroke(dp(2), 0xFF00FF66.toInt())
+                      }
+                  }
+                  root.addView(TextView(this).apply {
+                      text = "S2VISION"
+                      setTextColor(Color.WHITE)
+                      textSize = 16f
+                      setTypeface(null, Typeface.BOLD)
+                  })
+                  addToggle(root, "Aimbot", cfgAim) { cfgAim = it }
+                  addToggle(root, "Triggerbot", cfgTrigger) { cfgTrigger = it }
+                  addToggle(root, "ESP", cfgEsp) { cfgEsp = it; espView?.postInvalidate() }
+                  addToggle(root, "Aim head", cfgHead) { cfgHead = it; espView?.postInvalidate() }
+                  addSeek(root, "Sensitivity", (cfgSens * 100).toInt(), 10, 100) { cfgSens = it / 100f }
+                  addSeek(root, "FOV", (cfgFov * 100).toInt(), 20, 100) {
+                      cfgFov = it / 100f
+                      espView?.postInvalidate()
+                  }
+                  addSeek(root, "Head ratio", (cfgHeadRatio * 100).toInt(), 10, 40) {
+                      cfgHeadRatio = it / 100f
+                      espView?.postInvalidate()
+                  }
+                  val on = S2Accessibility.instance != null
+                  root.addView(TextView(this).apply {
+                      text = if (on) "Accessibility: ON" else "Accessibility: OFF"
+                      setTextColor(if (on) 0xFF00FF66.toInt() else 0xFFFFAA00.toInt())
+                      textSize = 12f
+                  })
+                  return root
+              }
+
+              private fun addToggle(parent: LinearLayout, label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+                  val sw = Switch(this).apply {
+                      text = label
+                      setTextColor(Color.WHITE)
+                      textSize = 14f
+                      isChecked = checked
+                      setOnCheckedChangeListener { _, v -> onChange(v) }
+                  }
+                  parent.addView(sw)
+              }
+
+              private fun addSeek(parent: LinearLayout, label: String, initial: Int, min: Int, max: Int, onChange: (Int) -> Unit) {
+                  val tv = TextView(this).apply {
+                      text = "$label: $initial%"
+                      setTextColor(Color.LTGRAY)
+                      textSize = 12f
+                  }
+                  val sb = SeekBar(this).apply {
+                      this.max = max - min
+                      progress = (initial - min).coerceIn(0, max - min)
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(seekBar: SeekBar?, p: Int, fromUser: Boolean) {
+                              val v = p + min
+                              tv.text = "$label: $v%"
+                              onChange(v)
+                          }
+                          override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+                          override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+                      })
+                  }
+                  parent.addView(tv)
+                  parent.addView(sb)
               }
 
               private fun handleFrame(image: Image) {
                   val now = SystemClock.elapsedRealtime()
-                  if (now - lastAim < AIM_INTERVAL_MS) return
+                  if (now - lastProcessTime < PROCESS_INTERVAL_MS) return
+                  lastProcessTime = now
 
                   val plane = image.planes[0]
                   val buf = plane.buffer
+                  buf.rewind()
                   val rowStride = plane.rowStride
                   val pixelStride = plane.pixelStride
                   val rowPadding = rowStride - pixelStride * image.width
+                  val rawW = image.width + rowPadding / pixelStride
 
-                  val raw = Bitmap.createBitmap(
-                      image.width + rowPadding / pixelStride,
-                      image.height, Bitmap.Config.ARGB_8888
-                  )
+                  val raw = Bitmap.createBitmap(rawW, image.height, Bitmap.Config.ARGB_8888)
                   raw.copyPixelsFromBuffer(buf)
                   val bmp = Bitmap.createBitmap(raw, 0, 0, image.width, image.height)
                   if (raw != bmp) raw.recycle()
 
                   val small = Bitmap.createScaledBitmap(bmp, PROCESS_W, PROCESS_H, false)
                   bmp.recycle()
-                  val pixels = IntArray(PROCESS_W * PROCESS_H)
-                  small.getPixels(pixels, 0, PROCESS_W, 0, 0, PROCESS_W, PROCESS_H)
+                  small.getPixels(pxBuf, 0, PROCESS_W, 0, 0, PROCESS_W, PROCESS_H)
                   small.recycle()
 
-                  val boxes = findRedBoxes(pixels, PROCESS_W, PROCESS_H)
-                  if (!AIM_ENABLED || boxes.isEmpty()) return
-
-                  val cx = PROCESS_W / 2f
-                  val cy = PROCESS_H / 2f
-                  val fovR = PROCESS_W * AIM_FOV / 2f
-
-                  val target = boxes
-                      .filter { b -> hypot((b.cx - cx).toDouble(), (b.cy - cy).toDouble()) <= fovR }
-                      .minByOrNull { b -> (b.cx - cx) * (b.cx - cx) + (b.cy - cy) * (b.cy - cy) }
-                      ?: return
-
-                  val tx = target.cx
-                  val ty = if (AIM_HEAD) target.t + (target.b - target.t) * HEAD_RATIO else target.cy
-
-                  val sx = tx / PROCESS_W * screenW
-                  val sy = ty / PROCESS_H * screenH
-                  val scx = screenW / 2f
-                  val scy = screenH / 2f
-
-                  val dx = sx - scx
-                  val dy = sy - scy
-                  val angle = atan2(dy.toDouble(), dx.toDouble())
-                  val swipeDist = hypot(dx.toDouble(), dy.toDouble()).toFloat() * AIM_SENSITIVITY
-                  val endX = scx + (cos(angle) * swipeDist).toFloat()
-                  val endY = scy + (sin(angle) * swipeDist).toFloat()
-
-                  S2Accessibility.instance?.swipe(scx, scy, endX, endY, AIM_SWIPE_MS)
-                  lastAim = now
+                  val boxes = findBoxes(pxBuf, PROCESS_W, PROCESS_H)
+                  val sx = screenW.toFloat() / PROCESS_W
+                  val sy = screenH.toFloat() / PROCESS_H
+                  val sboxes = ArrayList<SBox>(boxes.size)
+                  for (b in boxes) sboxes.add(SBox(b.l * sx, b.t * sy, b.r * sx, b.b * sy))
+                  lastBoxes = sboxes
+                  espView?.postInvalidate()
+                  processAim(sboxes, now)
               }
 
-              private data class Box(val l: Int, val t: Int, val r: Int, val b: Int) {
-                  val cx: Float get() = (l + r) / 2f
-                  val cy: Float get() = (t + b) / 2f
+              private fun processAim(boxes: List<SBox>, now: Long) {
+                  if ((!cfgAim && !cfgTrigger) || boxes.isEmpty()) return
+                  val cx = screenW / 2f
+                  val cy = screenH / 2f
+                  val fovR = screenW * cfgFov / 2f
+                  var best: SBox? = null
+                  var bestD = Float.MAX_VALUE
+                  for (b in boxes) {
+                      val bx = (b.l + b.r) / 2f
+                      val by = (b.t + b.b) / 2f
+                      val dx = bx - cx; val dy = by - cy
+                      val d = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                      if (d <= fovR && d < bestD) { best = b; bestD = d }
+                  }
+                  val t = best ?: return
+                  val aimX = (t.l + t.r) / 2f
+                  val aimY = if (cfgHead) t.t + (t.b - t.t) * cfgHeadRatio else (t.t + t.b) / 2f
+
+                  if (cfgAim && now - lastAimTime >= AIM_INTERVAL_MS) {
+                      lastAimTime = now
+                      val dx = aimX - cx; val dy = aimY - cy
+                      val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
+                      if (dist > 2f) {
+                          val ang = atan2(dy.toDouble(), dx.toDouble())
+                          val swipeDist = dist * cfgSens
+                          val endX = cx + (cos(ang) * swipeDist).toFloat()
+                          val endY = cy + (sin(ang) * swipeDist).toFloat()
+                          mainHandler.post { S2Accessibility.instance?.swipe(cx, cy, endX, endY, AIM_SWIPE_MS) }
+                      }
+                  }
+                  if (cfgTrigger && now - lastTriggerTime >= TRIGGER_INTERVAL_MS) {
+                      val margin = 30f
+                      if (cx >= t.l - margin && cx <= t.r + margin && cy >= t.t - margin && cy <= t.b + margin) {
+                          lastTriggerTime = now
+                          val fx = screenW * FIRE_X_RATIO
+                          val fy = screenH * FIRE_Y_RATIO
+                          mainHandler.post { S2Accessibility.instance?.tap(fx, fy, 20L) }
+                      }
+                  }
               }
 
               private fun isRed(px: Int): Boolean {
                   val r = (px shr 16) and 0xFF
                   val g = (px shr 8) and 0xFF
                   val b = px and 0xFF
-                  return r > 150 && r > g * 1.5 && r > b * 1.5
+                  if (r < 140) return false
+                  val maxGB = max(g, b)
+                  return r > g * 1.35f && r > b * 1.35f && (r - maxGB) >= 45
               }
 
-              private fun findRedBoxes(pixels: IntArray, w: Int, h: Int): List<Box> {
-                  val visited = BooleanArray(w * h)
-                  val boxes = mutableListOf<Box>()
-                  for (y in 0 until h) {
-                      for (x in 0 until w) {
-                          val idx = y * w + x
-                          if (visited[idx] || !isRed(pixels[idx])) continue
-                          var minX = x; var minY = y; var maxX = x; var maxY = y
-                          var count = 0
-                          val stack = ArrayDeque<Int>()
-                          stack.addLast(idx)
-                          while (stack.isNotEmpty()) {
-                              val i = stack.removeLast()
-                              if (visited[i] || !isRed(pixels[i])) continue
-                              visited[i] = true
-                              val px = i % w; val py = i / w
-                              if (px < minX) minX = px; if (px > maxX) maxX = px
-                              if (py < minY) minY = py; if (py > maxY) maxY = py
-                              count++
-                              if (px > 0 && !visited[i - 1]) stack.addLast(i - 1)
-                              if (px < w - 1 && !visited[i + 1]) stack.addLast(i + 1)
-                              if (py > 0 && !visited[i - w]) stack.addLast(i - w)
-                              if (py < h - 1 && !visited[i + w]) stack.addLast(i + w)
+              private fun findBoxes(pixels: IntArray, w: Int, h: Int): List<PBox> {
+                  visitedBuf.fill(false)
+                  val out = ArrayList<PBox>()
+                  val total = w * h
+                  for (i in 0 until total) {
+                      if (visitedBuf[i] || !isRed(pixels[i])) continue
+                      var sp = 0
+                      stackBuf[sp++] = i
+                      visitedBuf[i] = true
+                      var minX = i % w; var maxX = minX
+                      var minY = i / w; var maxY = minY
+                      var count = 0
+                      while (sp > 0) {
+                          val cur = stackBuf[--sp]
+                          val x = cur % w; val y = cur / w
+                          count++
+                          if (x < minX) minX = x
+                          if (x > maxX) maxX = x
+                          if (y < minY) minY = y
+                          if (y > maxY) maxY = y
+                          if (x > 0) {
+                              val n = cur - 1
+                              if (!visitedBuf[n] && isRed(pixels[n])) { visitedBuf[n] = true; stackBuf[sp++] = n }
                           }
-                          if (count >= MIN_CLUSTER) boxes.add(Box(minX, minY, maxX, maxY))
+                          if (x < w - 1) {
+                              val n = cur + 1
+                              if (!visitedBuf[n] && isRed(pixels[n])) { visitedBuf[n] = true; stackBuf[sp++] = n }
+                          }
+                          if (y > 0) {
+                              val n = cur - w
+                              if (!visitedBuf[n] && isRed(pixels[n])) { visitedBuf[n] = true; stackBuf[sp++] = n }
+                          }
+                          if (y < h - 1) {
+                              val n = cur + w
+                              if (!visitedBuf[n] && isRed(pixels[n])) { visitedBuf[n] = true; stackBuf[sp++] = n }
+                          }
+                      }
+                      if (count >= MIN_CLUSTER) out.add(PBox(minX, minY, maxX, maxY))
+                  }
+                  return out
+              }
+
+              private data class PBox(val l: Int, val t: Int, val r: Int, val b: Int)
+              private data class SBox(val l: Float, val t: Float, val r: Float, val b: Float)
+
+              private inner class EspView(context: Context) : View(context) {
+                  private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      style = Paint.Style.STROKE
+                      strokeWidth = 5f
+                      color = 0xFF00FF66.toInt()
+                  }
+                  private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      style = Paint.Style.FILL
+                      color = 0xFF00FF66.toInt()
+                  }
+                  private val fovPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      style = Paint.Style.STROKE
+                      strokeWidth = 3f
+                      color = 0x99FFFFFF.toInt()
+                  }
+
+                  override fun onDraw(canvas: Canvas) {
+                      super.onDraw(canvas)
+                      if (!cfgEsp) return
+                      val cx = width / 2f
+                      val cy = height / 2f
+                      canvas.drawCircle(cx, cy, width * cfgFov / 2f, fovPaint)
+                      val list = lastBoxes
+                      for (b in list) {
+                          canvas.drawRect(b.l, b.t, b.r, b.b, boxPaint)
+                          val hx = (b.l + b.r) / 2f
+                          val hy = if (cfgHead) b.t + (b.b - b.t) * cfgHeadRatio else (b.t + b.b) / 2f
+                          canvas.drawCircle(hx, hy, 6f, dotPaint)
                       }
                   }
-                  return boxes
               }
 
               override fun onDestroy() {
-                  virtualDisplay?.release(); imageReader?.close(); projection?.stop()
+                  try { espView?.let { wm?.removeView(it) } } catch (_: Exception) {}
+                  try { menuView?.let { wm?.removeView(it) } } catch (_: Exception) {}
+                  try { iconView?.let { wm?.removeView(it) } } catch (_: Exception) {}
+                  espView = null; menuView = null; iconView = null
+                  processingThread?.quitSafely()
+                  virtualDisplay?.release()
+                  imageReader?.close()
+                  projection?.stop()
                   super.onDestroy()
               }
           }
