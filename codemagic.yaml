@@ -10,6 +10,7 @@ workflows:
         script: |
           mkdir -p app/src/main/java/com/s2vision
           mkdir -p app/src/main/res/xml
+          mkdir -p app/src/main/res/values
 
           cat > settings.gradle <<'EOF'
           pluginManagement {
@@ -54,13 +55,20 @@ workflows:
           dependencies { }
           EOF
 
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources>
+              <string name="app_name">S2Vision</string>
+              <string name="acc_desc">S2Vision aim service</string>
+          </resources>
+          EOF
+
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
               <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
-              <application android:label="S2Vision" android:allowBackup="false"
+              <application android:label="@string/app_name" android:allowBackup="false"
                   android:theme="@android:style/Theme.Material.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true"
                       android:screenOrientation="landscape">
@@ -92,7 +100,7 @@ workflows:
               android:accessibilityFeedbackType="feedbackGeneric"
               android:canPerformGestures="true"
               android:notificationTimeout="100"
-              android:description="S2Vision aim service" />
+              android:description="@string/acc_desc" />
           EOF
 
           cat > app/src/main/java/com/s2vision/MainActivity.kt <<'EOF'
