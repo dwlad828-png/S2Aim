@@ -43,8 +43,8 @@ workflows:
                   applicationId "com.s2vision"
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
-                  versionName "1.0"
+                  versionCode 3
+                  versionName "3.0"
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -112,6 +112,7 @@ workflows:
           import android.app.*
           import android.content.Context
           import android.content.Intent
+          import android.content.SharedPreferences
           import android.content.pm.PackageManager
           import android.content.pm.ServiceInfo
           import android.graphics.*
@@ -160,7 +161,7 @@ workflows:
                       }
                   })
                   ll.addView(Button(this).apply {
-                      text = "3. START (screen capture)"
+                      text = "3. START (screen capture: ENTIRE SCREEN)"
                       setOnClickListener { requestProjection() }
                   })
                   setContentView(ll)
@@ -191,7 +192,7 @@ workflows:
                       return
                   }
                   if (!isAccessibilityEnabled()) {
-                      Toast.makeText(this, "Включи Accessibility service, иначе меню/аим не будет работать", Toast.LENGTH_LONG).show()
+                      Toast.makeText(this, "Включи Accessibility service, иначе аим/триггер не работают", Toast.LENGTH_LONG).show()
                   } else {
                       Toast.makeText(this, "В окне захвата выбери 'Весь экран' (Entire screen)!", Toast.LENGTH_LONG).show()
                   }
@@ -222,24 +223,29 @@ workflows:
               override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
               override fun onInterrupt() {}
 
-              fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long) {
+              fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long, onDone: () -> Unit) {
                   val path = Path().apply { moveTo(x1, y1); lineTo(x2, y2) }
-                  dispatch(path, durationMs)
+                  dispatch(path, durationMs, onDone)
               }
 
-              fun tap(x: Float, y: Float, durationMs: Long) {
-                  val path = Path().apply { moveTo(x, y); lineTo(x + 1f, y) }
-                  dispatch(path, durationMs)
+              fun tap(x: Float, y: Float, durationMs: Long, onDone: () -> Unit) {
+                  val path = Path().apply { moveTo(x, y); lineTo(x + 0.5f, y + 0.5f) }
+                  dispatch(path, durationMs, onDone)
               }
 
-              private fun dispatch(path: Path, durationMs: Long) {
+              private fun dispatch(path: Path, durationMs: Long, onDone: () -> Unit) {
                   try {
                       val g = GestureDescription.Builder()
                           .addStroke(GestureDescription.StrokeDescription(path, 0L, durationMs))
                           .build()
-                      dispatchGesture(g, null, null)
+                      val ok = dispatchGesture(g, object : AccessibilityService.GestureResultCallback() {
+                          override fun onCompleted(gestureDescription: GestureDescription?) { onDone() }
+                          override fun onCancelled(gestureDescription: GestureDescription?) { onDone() }
+                      }, null)
+                      if (!ok) onDone()
                   } catch (e: Exception) {
                       Log.e("S2Vision", "gesture error", e)
+                      onDone()
                   }
               }
           }
@@ -249,24 +255,31 @@ workflows:
                   private const val TAG = "S2Vision"
                   private const val CHANNEL_ID = "s2v"
                   private const val NOTIF_ID = 1
-                  private const val PROCESS_W = 320
-                  private const val PROCESS_H = 180
-                  private const val MIN_CLUSTER = 25
-                  private const val PROCESS_INTERVAL_MS = 60L
-                  private const val AIM_INTERVAL_MS = 70L
-                  private const val AIM_SWIPE_MS = 45L
-                  private const val TRIGGER_INTERVAL_MS = 140L
-                  private const val FIRE_X_RATIO = 0.88f
-                  private const val FIRE_Y_RATIO = 0.75f
+                  private const val PROCESS_W = 384
+                  private const val PROCESS_H = 216
+                  private const val MIN_CLUSTER = 18
+                  private const val PROCESS_INTERVAL_MS = 55L
+                  private const val AIM_INTERVAL_MS = 65L
+                  private const val AIM_SWIPE_MS = 55L
+                  private const val TRIGGER_INTERVAL_MS = 110L
+                  private const val TAP_MS = 35L
+                  private const val AIM_DEADZONE = 5f
               }
 
+              private lateinit var prefs: SharedPreferences
               @Volatile private var cfgAim = true
-              @Volatile private var cfgTrigger = false
+              @Volatile private var cfgTrigger = true
               @Volatile private var cfgEsp = true
               @Volatile private var cfgHead = true
-              @Volatile private var cfgSens = 0.35f
-              @Volatile private var cfgFov = 0.40f
-              @Volatile private var cfgHeadRatio = 0.20f
+              @Volatile private var cfgShowFire = true
+              @Volatile private var cfgSens = 0.9f
+              @Volatile private var cfgFov = 0.45f
+              @Volatile private var cfgHeadRatio = 0.18f
+              @Volatile private var colorMode = 0
+              @Volatile private var fireRx = 0.88f
+              @Volatile private var fireRy = 0.75f
+              @Volatile private var gestureBusy = false
+              private var lastGestureSet = 0L
 
               private var projection: MediaProjection? = null
               private var virtualDisplay: VirtualDisplay? = null
@@ -277,27 +290,45 @@ workflows:
               private val mainHandler = Handler(Looper.getMainLooper())
               private var processingThread: HandlerThread? = null
               private var processingHandler: Handler? = null
-              private var lastProcessTime = 0L
-              private var lastAimTime = 0L
-              private var lastTriggerTime = 0L
+              private var lastProcess = 0L
+              private var lastAim = 0L
+              private var lastTrigger = 0L
               @Volatile private var lastBoxes: List<SBox> = emptyList()
 
               private var usedWm: WindowManager? = null
-              private var overlayType: Int = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+              private var overlayType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
               private var espView: EspView? = null
               private var iconView: View? = null
+              private var markerView: View? = null
               private var menuView: View? = null
               private var menuVisible = false
               private var overlaysAdded = false
+              private var lastOverlayTry = 0L
 
               private val pxBuf = IntArray(PROCESS_W * PROCESS_H)
-              private val visitedBuf = BooleanArray(PROCESS_W * PROCESS_H)
-              private val stackBuf = IntArray(PROCESS_W * PROCESS_H)
+              private val visited = BooleanArray(PROCESS_W * PROCESS_H)
+              private val stack = IntArray(PROCESS_W * PROCESS_H)
 
               override fun onCreate() {
                   super.onCreate()
+                  prefs = getSharedPreferences("s2v", Context.MODE_PRIVATE)
+                  loadPrefs()
                   processingThread = HandlerThread("s2proc").apply { start() }
                   processingHandler = Handler(processingThread!!.looper)
+              }
+
+              private fun loadPrefs() {
+                  cfgAim = prefs.getBoolean("aim", true)
+                  cfgTrigger = prefs.getBoolean("trigger", true)
+                  cfgEsp = prefs.getBoolean("esp", true)
+                  cfgHead = prefs.getBoolean("head", true)
+                  cfgShowFire = prefs.getBoolean("showfire", true)
+                  cfgSens = prefs.getFloat("sens", 0.9f)
+                  cfgFov = prefs.getFloat("fov", 0.45f)
+                  cfgHeadRatio = prefs.getFloat("hr", 0.18f)
+                  colorMode = prefs.getInt("color", 0)
+                  fireRx = prefs.getFloat("fx", 0.88f)
+                  fireRy = prefs.getFloat("fy", 0.75f)
               }
 
               override fun onBind(intent: Intent?): IBinder? = null
@@ -308,9 +339,7 @@ workflows:
                   val data: Intent? = intent?.getParcelableExtra("data")
                   startFgs()
                   mainHandler.post { addOverlays() }
-                  if (rc != -1 && data != null) {
-                      initProjectionSafe(rc, data)
-                  }
+                  if (rc != -1 && data != null) initProjectionSafe(rc, data)
                   return START_STICKY
               }
 
@@ -335,9 +364,7 @@ workflows:
                       val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                       projection = mpm.getMediaProjection(rc, data)
                       projection?.registerCallback(object : MediaProjection.Callback() {
-                          override fun onStop() {
-                              Log.w(TAG, "projection stopped - keeping overlay")
-                          }
+                          override fun onStop() { Log.w(TAG, "projection stopped") }
                       }, mainHandler)
 
                       val wmngr = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -374,6 +401,7 @@ workflows:
                       val wm = acc.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
                       if (wm != null) return Pair(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, wm)
                   }
+                  if (!Settings.canDrawOverlays(this)) return null
                   val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
                   return if (wm != null) Pair(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, wm) else null
               }
@@ -381,8 +409,18 @@ workflows:
               private fun addOverlays() {
                   if (overlaysAdded) return
                   val pair = pickOverlayWm() ?: return
-                  overlayType = pair.first
+                  val type = pair.first
                   val wm = pair.second
+                  if (screenW == 0) {
+                      val wmngr = getSystemService(WINDOW_SERVICE) as WindowManager
+                      val dm = DisplayMetrics()
+                      @Suppress("DEPRECATION")
+                      wmngr.defaultDisplay.getRealMetrics(dm)
+                      screenW = dm.widthPixels
+                      screenH = dm.heightPixels
+                      densityDpi = dm.densityDpi
+                  }
+                  overlayType = type
                   usedWm = wm
 
                   val ev = EspView(this)
@@ -449,7 +487,62 @@ workflows:
                           else -> true
                       }
                   }
-                  try { wm.addView(iv, lp); iconView = iv; overlaysAdded = true } catch (e: Exception) { Log.e(TAG, "add icon", e) }
+                  try { wm.addView(iv, lp); iconView = iv } catch (e: Exception) { Log.e(TAG, "add icon", e) }
+
+                  val msize = dp(46)
+                  val mv = TextView(this).apply {
+                      text = "F"
+                      setTextColor(Color.BLACK)
+                      textSize = 16f
+                      gravity = Gravity.CENTER
+                      elevation = 10f
+                      background = GradientDrawable().apply {
+                          shape = GradientDrawable.OVAL
+                          setColor(0xFFFF9800.toInt())
+                          setStroke(dp(3), 0xFFFFFFFF.toInt())
+                      }
+                  }
+                  val mlp = WindowManager.LayoutParams(
+                      msize, msize,
+                      overlayType,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  mlp.gravity = Gravity.TOP or Gravity.START
+                  mlp.x = (fireRx * screenW - msize / 2).toInt().coerceIn(0, screenW - msize)
+                  mlp.y = (fireRy * screenH - msize / 2).toInt().coerceIn(0, screenH - msize)
+
+                  var mDownX = 0f; var mDownY = 0f
+                  var mStartX = 0; var mStartY = 0
+                  mv.setOnTouchListener { v, e ->
+                      when (e.actionMasked) {
+                          MotionEvent.ACTION_DOWN -> {
+                              mDownX = e.rawX; mDownY = e.rawY
+                              mStartX = mlp.x; mStartY = mlp.y
+                              true
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = e.rawX - mDownX
+                              val dy = e.rawY - mDownY
+                              mlp.x = (mStartX + dx.toInt()).coerceIn(0, max(0, screenW - msize))
+                              mlp.y = (mStartY + dy.toInt()).coerceIn(0, max(0, screenH - msize))
+                              try { wm.updateViewLayout(v, mlp) } catch (_: Exception) {}
+                              true
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              fireRx = ((mlp.x + msize / 2).toFloat() / screenW).coerceIn(0.05f, 0.95f)
+                              fireRy = ((mlp.y + msize / 2).toFloat() / screenH).coerceIn(0.05f, 0.95f)
+                              prefs.edit().putFloat("fx", fireRx).putFloat("fy", fireRy).apply()
+                              true
+                          }
+                          else -> true
+                      }
+                  }
+                  mv.visibility = if (cfgShowFire) View.VISIBLE else View.GONE
+                  try { wm.addView(mv, mlp); markerView = mv } catch (e: Exception) { Log.e(TAG, "add marker", e) }
+
+                  overlaysAdded = true
               }
 
               private fun toggleMenu() {
@@ -481,6 +574,12 @@ workflows:
                   }
               }
 
+              private fun colorName(m: Int): String = when (m) {
+                  0 -> "RED"
+                  1 -> "YELLOW"
+                  else -> "MAGENTA"
+              }
+
               private fun buildMenu(): View {
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
@@ -498,17 +597,35 @@ workflows:
                       textSize = 16f
                       setTypeface(null, Typeface.BOLD)
                   })
-                  addToggle(root, "Aimbot", cfgAim) { cfgAim = it }
-                  addToggle(root, "Triggerbot", cfgTrigger) { cfgTrigger = it }
-                  addToggle(root, "ESP", cfgEsp) { cfgEsp = it; espView?.postInvalidate() }
-                  addToggle(root, "Aim head", cfgHead) { cfgHead = it; espView?.postInvalidate() }
-                  addSeek(root, "Sensitivity", (cfgSens * 100).toInt(), 10, 100) { cfgSens = it / 100f }
+                  addToggle(root, "Aimbot", cfgAim) { cfgAim = it; prefs.edit().putBoolean("aim", it).apply() }
+                  addToggle(root, "Triggerbot", cfgTrigger) { cfgTrigger = it; prefs.edit().putBoolean("trigger", it).apply() }
+                  addToggle(root, "ESP", cfgEsp) { cfgEsp = it; prefs.edit().putBoolean("esp", it).apply(); espView?.postInvalidate() }
+                  addToggle(root, "Aim head", cfgHead) { cfgHead = it; prefs.edit().putBoolean("head", it).apply(); espView?.postInvalidate() }
+                  addToggle(root, "Fire marker", cfgShowFire) {
+                      cfgShowFire = it
+                      prefs.edit().putBoolean("showfire", it).apply()
+                      markerView?.visibility = if (it) View.VISIBLE else View.GONE
+                  }
+                  root.addView(Button(this).apply {
+                      text = "Color: " + colorName(colorMode)
+                      setOnClickListener {
+                          colorMode = (colorMode + 1) % 3
+                          prefs.edit().putInt("color", colorMode).apply()
+                          text = "Color: " + colorName(colorMode)
+                      }
+                  })
+                  addSeek(root, "Sensitivity", (cfgSens * 100).toInt(), 10, 200) {
+                      cfgSens = it / 100f
+                      prefs.edit().putFloat("sens", cfgSens).apply()
+                  }
                   addSeek(root, "FOV", (cfgFov * 100).toInt(), 20, 100) {
                       cfgFov = it / 100f
+                      prefs.edit().putFloat("fov", cfgFov).apply()
                       espView?.postInvalidate()
                   }
                   addSeek(root, "Head ratio", (cfgHeadRatio * 100).toInt(), 10, 40) {
                       cfgHeadRatio = it / 100f
+                      prefs.edit().putFloat("hr", cfgHeadRatio).apply()
                       espView?.postInvalidate()
                   }
                   val on = S2Accessibility.instance != null
@@ -516,6 +633,11 @@ workflows:
                       text = if (on) "Accessibility: ON" else "Accessibility: OFF"
                       setTextColor(if (on) 0xFF00FF66.toInt() else 0xFFFFAA00.toInt())
                       textSize = 12f
+                  })
+                  root.addView(TextView(this).apply {
+                      text = "В игре: Подсветка врагов = ВКЛ, цвет = выбранный"
+                      setTextColor(Color.LTGRAY)
+                      textSize = 11f
                   })
                   root.addView(Button(this).apply {
                       text = "CLOSE"
@@ -560,8 +682,13 @@ workflows:
 
               private fun handleFrame(image: Image) {
                   val now = SystemClock.elapsedRealtime()
-                  if (now - lastProcessTime < PROCESS_INTERVAL_MS) return
-                  lastProcessTime = now
+                  if (now - lastProcess < PROCESS_INTERVAL_MS) return
+                  lastProcess = now
+
+                  if (!overlaysAdded && now - lastOverlayTry > 800) {
+                      lastOverlayTry = now
+                      mainHandler.post { addOverlays() }
+                  }
 
                   val plane = image.planes[0]
                   val buf = plane.buffer
@@ -592,69 +719,98 @@ workflows:
               }
 
               private fun processAim(boxes: List<SBox>, now: Long) {
+                  if (menuVisible) return
                   if ((!cfgAim && !cfgTrigger) || boxes.isEmpty()) return
+                  val acc = S2Accessibility.instance ?: return
+                  if (gestureBusy && now - lastGestureSet > 400) gestureBusy = false
+                  if (gestureBusy) return
+
                   val cx = screenW / 2f
                   val cy = screenH / 2f
                   val fovR = screenW * cfgFov / 2f
                   var best: SBox? = null
                   var bestD = Float.MAX_VALUE
                   for (b in boxes) {
-                      val bx = (b.l + b.r) / 2f
-                      val by = (b.t + b.b) / 2f
-                      val dx = bx - cx; val dy = by - cy
+                      val ax = (b.l + b.r) / 2f
+                      val ay = if (cfgHead) b.t + (b.b - b.t) * cfgHeadRatio else (b.t + b.b) / 2f
+                      val dx = ax - cx; val dy = ay - cy
                       val d = hypot(dx.toDouble(), dy.toDouble()).toFloat()
                       if (d <= fovR && d < bestD) { best = b; bestD = d }
                   }
                   val t = best ?: return
                   val aimX = (t.l + t.r) / 2f
                   val aimY = if (cfgHead) t.t + (t.b - t.t) * cfgHeadRatio else (t.t + t.b) / 2f
+                  val dx = aimX - cx; val dy = aimY - cy
+                  val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
 
-                  if (cfgAim && now - lastAimTime >= AIM_INTERVAL_MS) {
-                      lastAimTime = now
-                      val dx = aimX - cx; val dy = aimY - cy
-                      val dist = hypot(dx.toDouble(), dy.toDouble()).toFloat()
-                      if (dist > 2f) {
-                          val ang = atan2(dy.toDouble(), dx.toDouble())
-                          val swipeDist = dist * cfgSens
-                          val endX = cx + (cos(ang) * swipeDist).toFloat()
-                          val endY = cy + (sin(ang) * swipeDist).toFloat()
-                          mainHandler.post { S2Accessibility.instance?.swipe(cx, cy, endX, endY, AIM_SWIPE_MS) }
-                      }
+                  var didAim = false
+                  if (cfgAim && dist > AIM_DEADZONE && now - lastAim >= AIM_INTERVAL_MS) {
+                      lastAim = now
+                      didAim = true
+                      gestureBusy = true
+                      lastGestureSet = now
+                      val ang = atan2(dy.toDouble(), dx.toDouble())
+                      val move = (dist * cfgSens).coerceAtLeast(10f).coerceAtMost(screenW * 0.8f)
+                      val ex = (cx + cos(ang) * move).toFloat().coerceIn(4f, screenW - 4f)
+                      val ey = (cy + sin(ang) * move).toFloat().coerceIn(4f, screenH - 4f)
+                      mainHandler.post { acc.swipe(cx, cy, ex, ey, AIM_SWIPE_MS) { gestureBusy = false } }
                   }
-                  if (cfgTrigger && now - lastTriggerTime >= TRIGGER_INTERVAL_MS) {
-                      val margin = 30f
+
+                  if (!didAim && cfgTrigger && now - lastTrigger >= TRIGGER_INTERVAL_MS) {
+                      val margin = 10f
                       if (cx >= t.l - margin && cx <= t.r + margin && cy >= t.t - margin && cy <= t.b + margin) {
-                          lastTriggerTime = now
-                          val fx = screenW * FIRE_X_RATIO
-                          val fy = screenH * FIRE_Y_RATIO
-                          mainHandler.post { S2Accessibility.instance?.tap(fx, fy, 20L) }
+                          lastTrigger = now
+                          gestureBusy = true
+                          lastGestureSet = now
+                          val fx = (fireRx * screenW).coerceIn(4f, screenW - 4f)
+                          val fy = (fireRy * screenH).coerceIn(4f, screenH - 4f)
+                          mainHandler.post { acc.tap(fx, fy, TAP_MS) { gestureBusy = false } }
                       }
                   }
               }
 
-              private fun isRed(px: Int): Boolean {
+              private fun isTargetColor(px: Int): Boolean {
                   val r = (px shr 16) and 0xFF
                   val g = (px shr 8) and 0xFF
                   val b = px and 0xFF
-                  if (r < 140) return false
-                  val maxGB = max(g, b)
-                  return r > g * 1.35f && r > b * 1.35f && (r - maxGB) >= 45
+                  val mx = max(r, max(g, b))
+                  val mn = min(r, min(g, b))
+                  if (mx < 120 || (mx - mn) < 55) return false
+                  return when (colorMode) {
+                      0 -> r >= 130 && r > g * 1.25f && r > b * 1.25f
+                      1 -> r >= 140 && g >= 110 && b < 130 && abs(r - g) < 90 && r > b * 1.3f
+                      else -> r >= 120 && b >= 110 && g < r * 0.85f && g < b * 0.95f
+                  }
               }
 
               private fun findBoxes(pixels: IntArray, w: Int, h: Int): List<PBox> {
-                  visitedBuf.fill(false)
+                  visited.fill(false)
                   val out = ArrayList<PBox>()
                   val total = w * h
+                  val markerPx = 46f * resources.displayMetrics.density * w / max(1, screenW)
+                  val maskR = markerPx * 0.85f
+                  val maskR2 = maskR * maskR
+                  val maskX = fireRx * w
+                  val maskY = fireRy * h
+                  val useMask = cfgShowFire
+
                   for (i in 0 until total) {
-                      if (visitedBuf[i] || !isRed(pixels[i])) continue
+                      if (visited[i] || !isTargetColor(pixels[i])) continue
+                      val ix = i % w
+                      val iy = i / w
+                      if (useMask) {
+                          val mdx = ix - maskX
+                          val mdy = iy - maskY
+                          if (mdx * mdx + mdy * mdy < maskR2) { visited[i] = true; continue }
+                      }
                       var sp = 0
-                      stackBuf[sp++] = i
-                      visitedBuf[i] = true
-                      var minX = i % w; var maxX = minX
-                      var minY = i / w; var maxY = minY
+                      stack[sp++] = i
+                      visited[i] = true
+                      var minX = ix; var maxX = ix
+                      var minY = iy; var maxY = iy
                       var count = 0
                       while (sp > 0) {
-                          val cur = stackBuf[--sp]
+                          val cur = stack[--sp]
                           val x = cur % w; val y = cur / w
                           count++
                           if (x < minX) minX = x
@@ -663,22 +819,28 @@ workflows:
                           if (y > maxY) maxY = y
                           if (x > 0) {
                               val n = cur - 1
-                              if (!visitedBuf[n] && isRed(pixels[n])) { visitedBuf[n] = true; stackBuf[sp++] = n }
+                              if (!visited[n] && isTargetColor(pixels[n])) { visited[n] = true; stack[sp++] = n }
                           }
                           if (x < w - 1) {
                               val n = cur + 1
-                              if (!visitedBuf[n] && isRed(pixels[n])) { visitedBuf[n] = true; stackBuf[sp++] = n }
+                              if (!visited[n] && isTargetColor(pixels[n])) { visited[n] = true; stack[sp++] = n }
                           }
                           if (y > 0) {
                               val n = cur - w
-                              if (!visitedBuf[n] && isRed(pixels[n])) { visitedBuf[n] = true; stackBuf[sp++] = n }
+                              if (!visited[n] && isTargetColor(pixels[n])) { visited[n] = true; stack[sp++] = n }
                           }
                           if (y < h - 1) {
                               val n = cur + w
-                              if (!visitedBuf[n] && isRed(pixels[n])) { visitedBuf[n] = true; stackBuf[sp++] = n }
+                              if (!visited[n] && isTargetColor(pixels[n])) { visited[n] = true; stack[sp++] = n }
                           }
                       }
-                      if (count >= MIN_CLUSTER) out.add(PBox(minX, minY, maxX, maxY))
+                      if (count >= MIN_CLUSTER) {
+                          val bw = maxX - minX + 1
+                          val bh = maxY - minY + 1
+                          if (bw in 3..(w / 2) && bh in 5..(h * 9 / 10)) {
+                              out.add(PBox(minX, minY, maxX, maxY))
+                          }
+                      }
                   }
                   return out
               }
@@ -723,7 +885,8 @@ workflows:
                   try { espView?.let { wm?.removeView(it) } } catch (_: Exception) {}
                   try { menuView?.let { wm?.removeView(it) } } catch (_: Exception) {}
                   try { iconView?.let { wm?.removeView(it) } } catch (_: Exception) {}
-                  espView = null; menuView = null; iconView = null
+                  try { markerView?.let { wm?.removeView(it) } } catch (_: Exception) {}
+                  espView = null; menuView = null; iconView = null; markerView = null
                   overlaysAdded = false
                   processingThread?.quitSafely()
                   virtualDisplay?.release()
