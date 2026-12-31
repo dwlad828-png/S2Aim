@@ -43,8 +43,8 @@ workflows:
                   applicationId "com.s2vision"
                   minSdk 26
                   targetSdk 34
-                  versionCode 5
-                  versionName "5.0"
+                  versionCode 6
+                  versionName "6.0"
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -149,7 +149,7 @@ workflows:
                   statusTv = TextView(this).apply { textSize = 16f; setTextColor(Color.WHITE) }
                   ll.addView(statusTv)
                   ll.addView(TextView(this).apply {
-                      text = "ВАЖНО: в окне захвата выбери 'Весь экран'. В игре включи 'Улучшение видимости персонажей' на максимум."
+                      text = "ВАЖНО: в окне захвата выбери 'Весь экран'. В игре включи 'Улучшение видимости персонажей' на 1.00."
                       setTextColor(Color.RED)
                       textSize = 13f
                   })
@@ -282,9 +282,11 @@ workflows:
                   private const val TAG = "S2Vision"
                   private const val CHANNEL_ID = "s2v"
                   private const val NOTIF_ID = 1
-                  private const val PROCESS_W = 640
-                  private const val PROCESS_H = 360
-                  private const val MIN_CLUSTER = 8
+                  private const val PROCESS_W = 800
+                  private const val PROCESS_H = 450
+                  private const val PREVIEW_W = 180
+                  private const val PREVIEW_H = 100
+                  private const val MIN_CLUSTER = 4
                   private const val PROCESS_INTERVAL_MS = 55L
                   private const val AIM_INTERVAL_MS = 60L
                   private const val AIM_SWIPE_MS = 55L
@@ -304,6 +306,11 @@ workflows:
               @Volatile private var cfgFov = 0.45f
               @Volatile private var cfgHeadRatio = 0.18f
               @Volatile private var colorMode = 3
+              @Volatile private var customR = 255
+              @Volatile private var customG = 60
+              @Volatile private var customB = 60
+              @Volatile private var customTol = 120
+              @Volatile private var pendingSample = false
               @Volatile private var fireRx = 0.88f
               @Volatile private var fireRy = 0.75f
               @Volatile private var gestureBusy = false
@@ -325,6 +332,7 @@ workflows:
               @Volatile private var lastRedCount = 0
               @Volatile private var frameCount = 0
               @Volatile private var fps = 0
+              @Volatile private var avgBright = 0
               private var lastFpsTime = 0L
               private var lastFpsFrame = 0
 
@@ -343,6 +351,8 @@ workflows:
               private var rippleX = 0f
               private var rippleY = 0f
               private var rippleUntil = 0L
+              @Volatile private var previewBitmap: Bitmap? = null
+              private val previewCanvas = Canvas()
 
               private val pxBuf = IntArray(PROCESS_W * PROCESS_H)
               private val visited = BooleanArray(PROCESS_W * PROCESS_H)
@@ -353,7 +363,7 @@ workflows:
                       val acc = if (S2Accessibility.instance != null) "ON" else "OFF"
                       val proj = if (projection != null) "ON" else "OFF"
                       debugTv?.visibility = if (cfgDebug) View.VISIBLE else View.GONE
-                      debugTv?.text = "FPS:$fps F:$frameCount B:${lastBoxes.size} R:$lastRedCount ACC:$acc PROJ:$proj C:${colorName(colorMode)}"
+                      debugTv?.text = "FPS:$fps F:$frameCount B:${lastBoxes.size} R:$lastRedCount AVG:$avgBright ACC:$acc PROJ:$proj C:${colorName(colorMode)}"
                       if (!overlaysAdded) mainHandler.post { addOverlays() }
                       mainHandler.postDelayed(this, 500)
                   }
@@ -378,6 +388,10 @@ workflows:
                   cfgFov = prefs.getFloat("fov", 0.45f)
                   cfgHeadRatio = prefs.getFloat("hr", 0.18f)
                   colorMode = prefs.getInt("color", 3)
+                  customR = prefs.getInt("cr", 255)
+                  customG = prefs.getInt("cg", 60)
+                  customB = prefs.getInt("cb", 60)
+                  customTol = prefs.getInt("ctol", 120)
                   fireRx = prefs.getFloat("fx", 0.88f)
                   fireRy = prefs.getFloat("fy", 0.75f)
               }
@@ -669,7 +683,9 @@ workflows:
                   1 -> "YELLOW/ORANGE"
                   2 -> "MAGENTA"
                   3 -> "AUTO"
-                  else -> "GREEN/CYAN"
+                  4 -> "GREEN/CYAN"
+                  5 -> "WHITE"
+                  else -> "CUSTOM($customR,$customG,$customB)"
               }
 
               private fun buildMenu(): View {
@@ -684,7 +700,7 @@ workflows:
                       }
                   }
                   root.addView(TextView(this).apply {
-                      text = "S2VISION 5.0"
+                      text = "S2VISION 6.0"
                       setTextColor(Color.WHITE)
                       textSize = 16f
                       setTypeface(null, Typeface.BOLD)
@@ -698,14 +714,21 @@ workflows:
                       prefs.edit().putBoolean("showfire", it).apply()
                       markerView?.visibility = if (it) View.VISIBLE else View.GONE
                   }
-                  addToggle(root, "Debug HUD", cfgDebug) { cfgDebug = it; prefs.edit().putBoolean("debug", it).apply() }
+                  addToggle(root, "Debug + preview", cfgDebug) { cfgDebug = it; prefs.edit().putBoolean("debug", it).apply() }
                   root.addView(Button(this).apply {
                       text = "Color: " + colorName(colorMode)
                       setOnClickListener {
-                          colorMode = (colorMode + 1) % 5
+                          colorMode = (colorMode + 1) % 7
                           prefs.edit().putInt("color", colorMode).apply()
                           text = "Color: " + colorName(colorMode)
                           espView?.postInvalidate()
+                      }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "Sample color from center"
+                      setOnClickListener {
+                          pendingSample = true
+                          toast("Наведи приціл на контур ворога і зачекай 1 сек")
                       }
                   })
                   addSeek(root, "Sensitivity", (cfgSens * 100).toInt(), 10, 200) {
@@ -771,6 +794,13 @@ workflows:
                       setOnClickListener {
                           startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
                               Uri.parse("package:$packageName")).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                      }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "Re-capture (Entire screen)"
+                      setOnClickListener {
+                          startActivity(Intent(this@OverlayService, MainActivity::class.java)
+                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
                       }
                   })
                   root.addView(Button(this).apply {
@@ -849,10 +879,37 @@ workflows:
                   val bmp = Bitmap.createBitmap(raw, 0, 0, image.width, image.height)
                   if (raw != bmp) raw.recycle()
 
-                  val small = Bitmap.createScaledBitmap(bmp, PROCESS_W, PROCESS_H, true)
+                  // nearest-neighbor (false) — не розмыває тонкий контур
+                  val small = Bitmap.createScaledBitmap(bmp, PROCESS_W, PROCESS_H, false)
                   bmp.recycle()
+
+                  if (cfgDebug) {
+                      val pb = previewBitmap ?: Bitmap.createBitmap(PREVIEW_W, PREVIEW_H, Bitmap.Config.ARGB_8888).also {
+                          previewBitmap = it
+                      }
+                      val c = Canvas(pb)
+                      c.drawBitmap(small, null, Rect(0, 0, PREVIEW_W, PREVIEW_H), Paint(Paint.FILTER_BITMAP_FLAG))
+                      previewBitmap = pb
+                  }
+
                   small.getPixels(pxBuf, 0, PROCESS_W, 0, 0, PROCESS_W, PROCESS_H)
                   small.recycle()
+
+                  var sum = 0L
+                  var cnt = 0
+                  var i = 0
+                  while (i < pxBuf.size) {
+                      val px = pxBuf[i]
+                      sum += ((px shr 16) and 0xFF) + ((px shr 8) and 0xFF) + (px and 0xFF)
+                      cnt += 3
+                      i += 37
+                  }
+                  avgBright = (sum / max(1, cnt)).toInt()
+
+                  if (pendingSample) {
+                      sampleColorFromCenter(pxBuf, PROCESS_W, PROCESS_H)
+                      pendingSample = false
+                  }
 
                   val boxes = findBoxes(pxBuf, PROCESS_W, PROCESS_H)
                   val sx = screenW.toFloat() / PROCESS_W
@@ -862,6 +919,49 @@ workflows:
                   lastBoxes = sboxes
                   espView?.postInvalidate()
                   processAim(sboxes, now)
+              }
+
+              private fun sampleColorFromCenter(pixels: IntArray, w: Int, h: Int) {
+                  val cx = w / 2
+                  val cy = h / 2
+                  val minR = max(10, w / 150)
+                  val maxR = max(60, w / 10)
+                  var sr = 0; var sg = 0; var sb = 0; var sc = 0
+                  var bestScore = 0f
+                  val y0 = max(0, cy - maxR); val y1 = min(h - 1, cy + maxR)
+                  val x0 = max(0, cx - maxR); val x1 = min(w - 1, cx + maxR)
+                  for (yy in y0..y1) {
+                      for (xx in x0..x1) {
+                          val dx = xx - cx; val dy = yy - cy
+                          val d2 = dx * dx + dy * dy
+                          if (d2 < minR * minR || d2 > maxR * maxR) continue
+                          val px = pixels[yy * w + xx]
+                          val r = (px shr 16) and 0xFF
+                          val g = (px shr 8) and 0xFF
+                          val b = px and 0xFF
+                          val mx = max(r, max(g, b))
+                          val mn = min(r, min(g, b))
+                          if (mx < 70) continue
+                          val score = (mx - mn) * 3f + mx * 0.5f
+                          if (score > bestScore * 0.6f) {
+                              sr += r; sg += g; sb += b; sc++
+                              if (score > bestScore) bestScore = score
+                          }
+                      }
+                  }
+                  if (sc > 10 && bestScore > 45f) {
+                      customR = sr / sc
+                      customG = sg / sc
+                      customB = sb / sc
+                      customTol = 130
+                      colorMode = 6
+                      prefs.edit()
+                          .putInt("cr", customR).putInt("cg", customG).putInt("cb", customB)
+                          .putInt("ctol", customTol).putInt("color", colorMode).apply()
+                      toast("Sampled RGB: $customR,$customG,$customB")
+                  } else {
+                      toast("Не знайдено яскравого контуру — наведи ближче на ворога")
+                  }
               }
 
               private fun processAim(boxes: List<SBox>, now: Long) {
@@ -918,18 +1018,21 @@ workflows:
                   val r = (px shr 16) and 0xFF
                   val g = (px shr 8) and 0xFF
                   val b = px and 0xFF
+                  val mx = max(r, max(g, b))
+                  if (mx < 75) return false
                   return when (colorMode) {
-                      0 -> r >= 100 && r - g >= 25 && r - b >= 25
-                      1 -> r >= 110 && g >= 80 && r - b >= 30 && g - b >= 20 && abs(r - g) <= 110
-                      2 -> r >= 100 && b >= 90 && r - g >= 25 && b - g >= 25
-                      4 -> g >= 100 && g - r >= 25 && b <= g * 1.2f
+                      0 -> r >= 95 && r - g >= 20 && r - b >= 20
+                      1 -> r >= 100 && g >= 70 && r - b >= 25 && g - b >= 15 && abs(r - g) <= 120
+                      2 -> r >= 95 && b >= 85 && r - g >= 20 && b - g >= 20
+                      4 -> g >= 95 && g - r >= 20 && b <= g * 1.25f
+                      5 -> r >= 180 && g >= 180 && b >= 180 && (max(r, max(g, b)) - min(r, min(g, b))) <= 55
+                      6 -> abs(r - customR) + abs(g - customG) + abs(b - customB) <= customTol
                       else -> {
-                          val mx = max(r, max(g, b))
                           val mn = min(r, min(g, b))
-                          if (mx < 110 || (mx - mn) < 35) false
-                          else if (g > r * 1.15f && g > b * 1.15f) false
-                          else if (b > r * 1.15f && b > g * 1.15f) false
-                          else r >= g * 0.8f || b >= g * 0.8f
+                          if ((mx - mn) < 20) false
+                          else if (g > r * 1.2f && g > b * 1.2f) false
+                          else if (b > r * 1.2f && b > g * 1.2f) false
+                          else r >= g * 0.75f || b >= g * 0.75f
                       }
                   }
               }
@@ -941,7 +1044,7 @@ workflows:
                   val density = resources.displayMetrics.density
 
                   val markerDiam = 46f * density * w / max(1, screenW)
-                  val markR = (markerDiam * 0.5f) * 1.35f
+                  val markR = (markerDiam * 0.5f) * 1.3f
                   val markR2 = markR * markR
                   val markCx = fireRx * w
                   val markCy = fireRy * h
@@ -959,7 +1062,7 @@ workflows:
                   val ilp = iconLp
                   if (ilp != null && iconSizePx > 0) {
                       val iconDiam = iconSizePx.toFloat() * w / max(1, screenW)
-                      val iconR = (iconDiam * 0.5f) * 1.35f
+                      val iconR = (iconDiam * 0.5f) * 1.3f
                       val iconR2 = iconR * iconR
                       val iconCx = (ilp.x + iconSizePx / 2f) * w / screenW
                       val iconCy = (ilp.y + iconSizePx / 2f) * h / screenH
@@ -1013,7 +1116,7 @@ workflows:
                       if (count >= MIN_CLUSTER) {
                           val bw = maxX - minX + 1
                           val bh = maxY - minY + 1
-                          if (bw in 2..(w / 2) && bh in 4..(h * 9 / 10)) {
+                          if (bw in 1..(w / 2) && bh in 2..(h * 95 / 100)) {
                               out.add(PBox(minX, minY, maxX, maxY))
                           }
                       }
@@ -1028,7 +1131,7 @@ workflows:
               private inner class EspView(context: Context) : View(context) {
                   private val boxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                       style = Paint.Style.STROKE
-                      strokeWidth = 3f
+                      strokeWidth = 5f
                   }
                   private val dotPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                       style = Paint.Style.FILL
@@ -1036,31 +1139,64 @@ workflows:
                   private val fovPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                       style = Paint.Style.STROKE
                       strokeWidth = 2f
-                      color = 0x22FFFFFF
+                      color = 0x33FFFFFF
                   }
                   private val ripplePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
                       style = Paint.Style.STROKE
                       strokeWidth = 4f
                       color = 0xCCFFFFFF.toInt()
                   }
+                  private val previewBorder = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      style = Paint.Style.STROKE
+                      strokeWidth = 2f
+                      color = 0xAA00FF66.toInt()
+                  }
+                  private val previewBoxPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                      style = Paint.Style.STROKE
+                      strokeWidth = 1.5f
+                      color = 0xFFFF0000.toInt()
+                  }
 
                   override fun onDraw(canvas: Canvas) {
                       super.onDraw(canvas)
-                      if (!cfgEsp || menuVisible) return
-                      val cx = width / 2f
-                      val cy = height / 2f
-                      canvas.drawCircle(cx, cy, width * cfgFov / 2f, fovPaint)
+                      if (menuVisible) return
+                      if (cfgEsp) {
+                          val cx = width / 2f
+                          val cy = height / 2f
+                          canvas.drawCircle(cx, cy, width * cfgFov / 2f, fovPaint)
 
-                      val isGreenMode = colorMode == 4
-                      val boxColor = if (isGreenMode) 0xFFFF00FF.toInt() else 0xFF00FF66.toInt()
-                      boxPaint.color = boxColor
-                      dotPaint.color = boxColor
+                          val isGreenMode = colorMode == 4
+                          val boxColor = if (isGreenMode) 0xFFFF00FF.toInt() else 0xFF00FF66.toInt()
+                          boxPaint.color = boxColor
+                          dotPaint.color = boxColor
 
-                      val off = 8f
-                      for (b in lastBoxes) {
-                          canvas.drawRect(b.l - off, b.t - off, b.r + off, b.b + off, boxPaint)
-                          val hx = (b.l + b.r) / 2f
-                          canvas.drawCircle(hx, b.t - off - 10f, 5f, dotPaint)
+                          val off = 6f
+                          for (b in lastBoxes) {
+                              canvas.drawRect(b.l - off, b.t - off, b.r + off, b.b + off, boxPaint)
+                              val hx = (b.l + b.r) / 2f
+                              canvas.drawCircle(hx, b.t - off - 10f, 5f, dotPaint)
+                          }
+                      }
+
+                      if (cfgDebug) {
+                          val pb = previewBitmap
+                          if (pb != null) {
+                              val pw = PREVIEW_W.toFloat()
+                              val ph = PREVIEW_H.toFloat()
+                              val left = 12f
+                              val top = height - ph - 12f
+                              canvas.drawBitmap(pb, left, top, null)
+                              canvas.drawRect(left, top, left + pw, top + ph, previewBorder)
+                              val w = width.toFloat().coerceAtLeast(1f)
+                              val h = height.toFloat().coerceAtLeast(1f)
+                              for (b in lastBoxes) {
+                                  val l = left + (b.l / w) * pw
+                                  val t = top + (b.t / h) * ph
+                                  val r = left + (b.r / w) * pw
+                                  val bt = top + (b.b / h) * ph
+                                  canvas.drawRect(l, t, r, bt, previewBoxPaint)
+                              }
+                          }
                       }
 
                       val now = SystemClock.elapsedRealtime()
