@@ -187,11 +187,13 @@ workflows:
 
               private fun requestProjection() {
                   if (!Settings.canDrawOverlays(this)) {
-                      Toast.makeText(this, "Grant overlay permission first", Toast.LENGTH_SHORT).show()
+                      Toast.makeText(this, "Сначала выдай Overlay permission", Toast.LENGTH_SHORT).show()
                       return
                   }
                   if (!isAccessibilityEnabled()) {
-                      Toast.makeText(this, "Accessibility is OFF - aim/trigger won't work", Toast.LENGTH_LONG).show()
+                      Toast.makeText(this, "Включи Accessibility service, иначе меню/аим не будет работать", Toast.LENGTH_LONG).show()
+                  } else {
+                      Toast.makeText(this, "В окне захвата выбери 'Весь экран' (Entire screen)!", Toast.LENGTH_LONG).show()
                   }
                   val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
                   @Suppress("DEPRECATION")
@@ -279,12 +281,14 @@ workflows:
               private var lastAimTime = 0L
               private var lastTriggerTime = 0L
               @Volatile private var lastBoxes: List<SBox> = emptyList()
-              private var wm: WindowManager? = null
+
+              private var usedWm: WindowManager? = null
+              private var overlayType: Int = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
               private var espView: EspView? = null
               private var iconView: View? = null
-              private var iconParams: WindowManager.LayoutParams? = null
               private var menuView: View? = null
               private var menuVisible = false
+              private var overlaysAdded = false
 
               private val pxBuf = IntArray(PROCESS_W * PROCESS_H)
               private val visitedBuf = BooleanArray(PROCESS_W * PROCESS_H)
@@ -302,11 +306,10 @@ workflows:
                   val rc = intent?.getIntExtra("rc", -1) ?: -1
                   @Suppress("DEPRECATION")
                   val data: Intent? = intent?.getParcelableExtra("data")
+                  startFgs()
+                  mainHandler.post { addOverlays() }
                   if (rc != -1 && data != null) {
-                      startFgs()
-                      initProjection(rc, data)
-                  } else {
-                      stopSelf()
+                      initProjectionSafe(rc, data)
                   }
                   return START_STICKY
               }
@@ -327,52 +330,66 @@ workflows:
                   }
               }
 
-              private fun initProjection(rc: Int, data: Intent) {
-                  val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-                  projection = mpm.getMediaProjection(rc, data)
-                  projection?.registerCallback(object : MediaProjection.Callback() {
-                      override fun onStop() { stopSelf() }
-                  }, mainHandler)
+              private fun initProjectionSafe(rc: Int, data: Intent) {
+                  try {
+                      val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                      projection = mpm.getMediaProjection(rc, data)
+                      projection?.registerCallback(object : MediaProjection.Callback() {
+                          override fun onStop() {
+                              Log.w(TAG, "projection stopped - keeping overlay")
+                          }
+                      }, mainHandler)
 
-                  val wmngr = getSystemService(WINDOW_SERVICE) as WindowManager
-                  val dm = DisplayMetrics()
-                  @Suppress("DEPRECATION")
-                  wmngr.defaultDisplay.getRealMetrics(dm)
-                  screenW = dm.widthPixels
-                  screenH = dm.heightPixels
-                  densityDpi = dm.densityDpi
+                      val wmngr = getSystemService(WINDOW_SERVICE) as WindowManager
+                      val dm = DisplayMetrics()
+                      @Suppress("DEPRECATION")
+                      wmngr.defaultDisplay.getRealMetrics(dm)
+                      screenW = dm.widthPixels
+                      screenH = dm.heightPixels
+                      densityDpi = dm.densityDpi
 
-                  imageReader = ImageReader.newInstance(screenW, screenH, PixelFormat.RGBA_8888, 2)
-                  imageReader?.setOnImageAvailableListener({ r ->
-                      val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
-                      try { handleFrame(img) } catch (e: Exception) { Log.e(TAG, "frame err", e) }
-                      img.close()
-                  }, processingHandler)
+                      imageReader = ImageReader.newInstance(screenW, screenH, PixelFormat.RGBA_8888, 2)
+                      imageReader?.setOnImageAvailableListener({ r ->
+                          val img = r.acquireLatestImage() ?: return@setOnImageAvailableListener
+                          try { handleFrame(img) } catch (e: Exception) { Log.e(TAG, "frame err", e) }
+                          img.close()
+                      }, processingHandler)
 
-                  virtualDisplay = projection?.createVirtualDisplay(
-                      "S2Vision", screenW, screenH, densityDpi,
-                      DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                      imageReader?.surface, null, mainHandler
-                  )
-                  mainHandler.post { addOverlays() }
+                      virtualDisplay = projection?.createVirtualDisplay(
+                          "S2Vision", screenW, screenH, densityDpi,
+                          DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                          imageReader?.surface, null, mainHandler
+                      )
+                  } catch (e: Exception) {
+                      Log.e(TAG, "initProjection err", e)
+                      Toast.makeText(applicationContext, "Capture error: ${e.message}", Toast.LENGTH_LONG).show()
+                  }
               }
 
               private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
 
-              private fun addOverlays() {
-                  if (!Settings.canDrawOverlays(this)) {
-                      Log.e(TAG, "no overlay permission")
-                      stopSelf()
-                      return
+              private fun pickOverlayWm(): Pair<Int, WindowManager>? {
+                  val acc = S2Accessibility.instance
+                  if (acc != null) {
+                      val wm = acc.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                      if (wm != null) return Pair(WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY, wm)
                   }
-                  val wm = getSystemService(WINDOW_SERVICE) as WindowManager
-                  this.wm = wm
+                  val wm = getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                  return if (wm != null) Pair(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, wm) else null
+              }
+
+              private fun addOverlays() {
+                  if (overlaysAdded) return
+                  val pair = pickOverlayWm() ?: return
+                  overlayType = pair.first
+                  val wm = pair.second
+                  usedWm = wm
 
                   val ev = EspView(this)
                   val elp = WindowManager.LayoutParams(
                       WindowManager.LayoutParams.MATCH_PARENT,
                       WindowManager.LayoutParams.MATCH_PARENT,
-                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                      overlayType,
                       WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
                       WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
                       WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
@@ -381,28 +398,29 @@ workflows:
                   )
                   try { wm.addView(ev, elp); espView = ev } catch (e: Exception) { Log.e(TAG, "add esp", e) }
 
-                  val size = dp(56)
+                  val size = dp(64)
                   val iv = TextView(this).apply {
                       text = "S2"
                       setTextColor(Color.WHITE)
-                      textSize = 14f
+                      textSize = 16f
                       gravity = Gravity.CENTER
+                      elevation = 12f
                       background = GradientDrawable().apply {
                           shape = GradientDrawable.OVAL
-                          setColor(0xDD111111.toInt())
-                          setStroke(dp(3), 0xFF00FF66.toInt())
+                          setColor(0xEE111111.toInt())
+                          setStroke(dp(4), 0xFF00FF66.toInt())
                       }
                   }
                   val lp = WindowManager.LayoutParams(
                       size, size,
-                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      overlayType,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                       PixelFormat.TRANSLUCENT
                   )
                   lp.gravity = Gravity.TOP or Gravity.START
-                  lp.x = dp(20)
-                  lp.y = dp(160)
-                  iconParams = lp
+                  lp.x = dp(100)
+                  lp.y = dp(80)
 
                   var downX = 0f; var downY = 0f
                   var startX = 0; var startY = 0
@@ -418,7 +436,7 @@ workflows:
                           MotionEvent.ACTION_MOVE -> {
                               val dx = e.rawX - downX
                               val dy = e.rawY - downY
-                              if (abs(dx) > dp(6) || abs(dy) > dp(6)) moved = true
+                              if (abs(dx) > dp(8) || abs(dy) > dp(8)) moved = true
                               lp.x = startX + dx.toInt()
                               lp.y = startY + dy.toInt()
                               try { wm.updateViewLayout(v, lp) } catch (_: Exception) {}
@@ -431,11 +449,11 @@ workflows:
                           else -> true
                       }
                   }
-                  try { wm.addView(iv, lp); iconView = iv } catch (e: Exception) { Log.e(TAG, "add icon", e) }
+                  try { wm.addView(iv, lp); iconView = iv; overlaysAdded = true } catch (e: Exception) { Log.e(TAG, "add icon", e) }
               }
 
               private fun toggleMenu() {
-                  val wm = wm ?: return
+                  val wm = usedWm ?: return
                   if (menuVisible) {
                       menuView?.let { try { wm.removeView(it) } catch (_: Exception) {} }
                       menuView = null
@@ -446,13 +464,14 @@ workflows:
                   val lp = WindowManager.LayoutParams(
                       WindowManager.LayoutParams.WRAP_CONTENT,
                       WindowManager.LayoutParams.WRAP_CONTENT,
-                      WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      overlayType,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
                       PixelFormat.TRANSLUCENT
                   )
                   lp.gravity = Gravity.TOP or Gravity.START
-                  lp.x = dp(20)
-                  lp.y = dp(40)
+                  lp.x = dp(100)
+                  lp.y = dp(160)
                   try {
                       wm.addView(m, lp)
                       menuView = m
@@ -465,11 +484,11 @@ workflows:
               private fun buildMenu(): View {
                   val root = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setPadding(dp(14), dp(10), dp(14), dp(10))
+                      setPadding(dp(16), dp(12), dp(16), dp(12))
                       background = GradientDrawable().apply {
                           shape = GradientDrawable.RECTANGLE
                           cornerRadius = dp(16).toFloat()
-                          setColor(0xE6111111.toInt())
+                          setColor(0xF0111111.toInt())
                           setStroke(dp(2), 0xFF00FF66.toInt())
                       }
                   }
@@ -497,6 +516,10 @@ workflows:
                       text = if (on) "Accessibility: ON" else "Accessibility: OFF"
                       setTextColor(if (on) 0xFF00FF66.toInt() else 0xFFFFAA00.toInt())
                       textSize = 12f
+                  })
+                  root.addView(Button(this).apply {
+                      text = "CLOSE"
+                      setOnClickListener { toggleMenu() }
                   })
                   return root
               }
@@ -696,10 +719,12 @@ workflows:
               }
 
               override fun onDestroy() {
+                  val wm = usedWm
                   try { espView?.let { wm?.removeView(it) } } catch (_: Exception) {}
                   try { menuView?.let { wm?.removeView(it) } } catch (_: Exception) {}
                   try { iconView?.let { wm?.removeView(it) } } catch (_: Exception) {}
                   espView = null; menuView = null; iconView = null
+                  overlaysAdded = false
                   processingThread?.quitSafely()
                   virtualDisplay?.release()
                   imageReader?.close()
