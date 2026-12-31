@@ -43,8 +43,8 @@ workflows:
                   applicationId "com.s2vision"
                   minSdk 26
                   targetSdk 34
-                  versionCode 3
-                  versionName "3.0"
+                  versionCode 4
+                  versionName "4.0"
               }
               compileOptions {
                   sourceCompatibility JavaVersion.VERSION_17
@@ -122,6 +122,7 @@ workflows:
           import android.media.Image
           import android.media.ImageReader
           import android.media.projection.MediaProjection
+          import android.media.projection.MediaProjectionConfig
           import android.media.projection.MediaProjectionManager
           import android.net.Uri
           import android.os.*
@@ -141,10 +142,15 @@ workflows:
                   super.onCreate(savedInstanceState)
                   val ll = LinearLayout(this).apply {
                       orientation = LinearLayout.VERTICAL
-                      setPadding(48, 80, 48, 48)
+                      setPadding(48, 60, 48, 48)
                   }
-                  statusTv = TextView(this).apply { textSize = 16f }
+                  statusTv = TextView(this).apply { textSize = 16f; setTextColor(Color.WHITE) }
                   ll.addView(statusTv)
+                  ll.addView(TextView(this).apply {
+                      text = "ВАЖНО: в окне захвата выбери 'Весь экран' (Entire screen), НЕ 'Одно приложение'. В игре включи Подсветку врагов (RED)."
+                      setTextColor(Color.RED)
+                      textSize = 13f
+                  })
                   ll.addView(Button(this).apply {
                       text = "1. Overlay permission"
                       setOnClickListener {
@@ -197,8 +203,14 @@ workflows:
                       Toast.makeText(this, "В окне захвата выбери 'Весь экран' (Entire screen)!", Toast.LENGTH_LONG).show()
                   }
                   val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
+                  val intent = if (Build.VERSION.SDK_INT >= 34) {
+                      mpm.createScreenCaptureIntent(MediaProjectionConfig.createConfigForDefaultDisplay())
+                  } else {
+                      @Suppress("DEPRECATION")
+                      mpm.createScreenCaptureIntent()
+                  }
                   @Suppress("DEPRECATION")
-                  startActivityForResult(mpm.createScreenCaptureIntent(), REQ_PROJ)
+                  startActivityForResult(intent, REQ_PROJ)
               }
 
               @Deprecated("Deprecated in Java")
@@ -229,7 +241,7 @@ workflows:
               }
 
               fun tap(x: Float, y: Float, durationMs: Long, onDone: () -> Unit) {
-                  val path = Path().apply { moveTo(x, y); lineTo(x + 0.5f, y + 0.5f) }
+                  val path = Path().apply { moveTo(x, y); lineTo(x + 1f, y + 1f) }
                   dispatch(path, durationMs, onDone)
               }
 
@@ -257,9 +269,9 @@ workflows:
                   private const val NOTIF_ID = 1
                   private const val PROCESS_W = 384
                   private const val PROCESS_H = 216
-                  private const val MIN_CLUSTER = 18
+                  private const val MIN_CLUSTER = 10
                   private const val PROCESS_INTERVAL_MS = 55L
-                  private const val AIM_INTERVAL_MS = 65L
+                  private const val AIM_INTERVAL_MS = 60L
                   private const val AIM_SWIPE_MS = 55L
                   private const val TRIGGER_INTERVAL_MS = 110L
                   private const val TAP_MS = 35L
@@ -272,6 +284,7 @@ workflows:
               @Volatile private var cfgEsp = true
               @Volatile private var cfgHead = true
               @Volatile private var cfgShowFire = true
+              @Volatile private var cfgDebug = true
               @Volatile private var cfgSens = 0.9f
               @Volatile private var cfgFov = 0.45f
               @Volatile private var cfgHeadRatio = 0.18f
@@ -294,12 +307,18 @@ workflows:
               private var lastAim = 0L
               private var lastTrigger = 0L
               @Volatile private var lastBoxes: List<SBox> = emptyList()
+              @Volatile private var lastRedCount = 0
+              @Volatile private var frameCount = 0
+              @Volatile private var fps = 0
+              private var lastFpsTime = 0L
+              private var lastFpsFrame = 0
 
               private var usedWm: WindowManager? = null
               private var overlayType = WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
               private var espView: EspView? = null
               private var iconView: View? = null
               private var markerView: View? = null
+              private var debugTv: TextView? = null
               private var menuView: View? = null
               private var menuVisible = false
               private var overlaysAdded = false
@@ -308,6 +327,18 @@ workflows:
               private val pxBuf = IntArray(PROCESS_W * PROCESS_H)
               private val visited = BooleanArray(PROCESS_W * PROCESS_H)
               private val stack = IntArray(PROCESS_W * PROCESS_H)
+
+              private val debugTick = object : Runnable {
+                  override fun run() {
+                      val acc = if (S2Accessibility.instance != null) "ON" else "OFF"
+                      val proj = if (projection != null) "ON" else "OFF"
+                      debugTv?.visibility = if (cfgDebug) View.VISIBLE else View.GONE
+                      debugTv?.text = "FPS:$fps F:$frameCount B:${lastBoxes.size} R:$lastRedCount ACC:$acc PROJ:$proj\n" +
+                          "B:0 → в игре вкл Подсветку врагов (RED) + 'Весь экран'"
+                      if (!overlaysAdded) mainHandler.post { addOverlays() }
+                      mainHandler.postDelayed(this, 500)
+                  }
+              }
 
               override fun onCreate() {
                   super.onCreate()
@@ -323,6 +354,7 @@ workflows:
                   cfgEsp = prefs.getBoolean("esp", true)
                   cfgHead = prefs.getBoolean("head", true)
                   cfgShowFire = prefs.getBoolean("showfire", true)
+                  cfgDebug = prefs.getBoolean("debug", true)
                   cfgSens = prefs.getFloat("sens", 0.9f)
                   cfgFov = prefs.getFloat("fov", 0.45f)
                   cfgHeadRatio = prefs.getFloat("hr", 0.18f)
@@ -339,8 +371,20 @@ workflows:
                   val data: Intent? = intent?.getParcelableExtra("data")
                   startFgs()
                   mainHandler.post { addOverlays() }
-                  if (rc != -1 && data != null) initProjectionSafe(rc, data)
+                  if (rc != -1 && data != null) {
+                      releaseProjection()
+                      initProjectionSafe(rc, data)
+                  }
                   return START_STICKY
+              }
+
+              private fun releaseProjection() {
+                  try { virtualDisplay?.release() } catch (_: Exception) {}
+                  try { imageReader?.close() } catch (_: Exception) {}
+                  try { projection?.stop() } catch (_: Exception) {}
+                  virtualDisplay = null
+                  imageReader = null
+                  projection = null
               }
 
               private fun startFgs() {
@@ -542,7 +586,28 @@ workflows:
                   mv.visibility = if (cfgShowFire) View.VISIBLE else View.GONE
                   try { wm.addView(mv, mlp); markerView = mv } catch (e: Exception) { Log.e(TAG, "add marker", e) }
 
+                  val dtv = TextView(this).apply {
+                      setTextColor(Color.YELLOW)
+                      textSize = 10f
+                      setBackgroundColor(0x88000000.toInt())
+                      setPadding(8, 4, 8, 4)
+                  }
+                  val dlp = WindowManager.LayoutParams(
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      WindowManager.LayoutParams.WRAP_CONTENT,
+                      overlayType,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                      WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                      WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  dlp.gravity = Gravity.TOP or Gravity.START
+                  dlp.x = dp(12)
+                  dlp.y = dp(12)
+                  try { wm.addView(dtv, dlp); debugTv = dtv } catch (e: Exception) { Log.e(TAG, "add debug", e) }
+
                   overlaysAdded = true
+                  mainHandler.post(debugTick)
               }
 
               private fun toggleMenu() {
@@ -576,7 +641,7 @@ workflows:
 
               private fun colorName(m: Int): String = when (m) {
                   0 -> "RED"
-                  1 -> "YELLOW"
+                  1 -> "YELLOW/ORANGE"
                   else -> "MAGENTA"
               }
 
@@ -606,6 +671,7 @@ workflows:
                       prefs.edit().putBoolean("showfire", it).apply()
                       markerView?.visibility = if (it) View.VISIBLE else View.GONE
                   }
+                  addToggle(root, "Debug HUD", cfgDebug) { cfgDebug = it; prefs.edit().putBoolean("debug", it).apply() }
                   root.addView(Button(this).apply {
                       text = "Color: " + colorName(colorMode)
                       setOnClickListener {
@@ -634,10 +700,28 @@ workflows:
                       setTextColor(if (on) 0xFF00FF66.toInt() else 0xFFFFAA00.toInt())
                       textSize = 12f
                   })
-                  root.addView(TextView(this).apply {
-                      text = "В игре: Подсветка врагов = ВКЛ, цвет = выбранный"
-                      setTextColor(Color.LTGRAY)
-                      textSize = 11f
+                  root.addView(Button(this).apply {
+                      text = "Test tap marker"
+                      setOnClickListener {
+                          val acc = S2Accessibility.instance
+                          if (acc == null) Toast.makeText(this@OverlayService, "Accessibility OFF", Toast.LENGTH_SHORT).show()
+                          else acc.tap(fireRx * screenW, fireRy * screenH, 50L) {}
+                      }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "Test swipe"
+                      setOnClickListener {
+                          val acc = S2Accessibility.instance
+                          if (acc == null) Toast.makeText(this@OverlayService, "Accessibility OFF", Toast.LENGTH_SHORT).show()
+                          else acc.swipe(screenW / 2f, screenH / 2f, screenW / 2f + 220f, screenH / 2f, 200L) {}
+                      }
+                  })
+                  root.addView(Button(this).apply {
+                      text = "Open S2Vision (re-capture)"
+                      setOnClickListener {
+                          startActivity(Intent(this@OverlayService, MainActivity::class.java)
+                              .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                      }
                   })
                   root.addView(Button(this).apply {
                       text = "CLOSE"
@@ -684,6 +768,12 @@ workflows:
                   val now = SystemClock.elapsedRealtime()
                   if (now - lastProcess < PROCESS_INTERVAL_MS) return
                   lastProcess = now
+                  frameCount++
+                  if (now - lastFpsTime >= 1000) {
+                      fps = ((frameCount - lastFpsFrame) * 1000 / max(1, now - lastFpsTime)).toInt()
+                      lastFpsFrame = frameCount
+                      lastFpsTime = now
+                  }
 
                   if (!overlaysAdded && now - lastOverlayTry > 800) {
                       lastOverlayTry = now
@@ -724,6 +814,7 @@ workflows:
                   val acc = S2Accessibility.instance ?: return
                   if (gestureBusy && now - lastGestureSet > 400) gestureBusy = false
                   if (gestureBusy) return
+                  if (screenW == 0 || screenH == 0) return
 
                   val cx = screenW / 2f
                   val cy = screenH / 2f
@@ -757,7 +848,7 @@ workflows:
                   }
 
                   if (!didAim && cfgTrigger && now - lastTrigger >= TRIGGER_INTERVAL_MS) {
-                      val margin = 10f
+                      val margin = 18f
                       if (cx >= t.l - margin && cx <= t.r + margin && cy >= t.t - margin && cy <= t.b + margin) {
                           lastTrigger = now
                           gestureBusy = true
@@ -773,13 +864,10 @@ workflows:
                   val r = (px shr 16) and 0xFF
                   val g = (px shr 8) and 0xFF
                   val b = px and 0xFF
-                  val mx = max(r, max(g, b))
-                  val mn = min(r, min(g, b))
-                  if (mx < 120 || (mx - mn) < 55) return false
                   return when (colorMode) {
-                      0 -> r >= 130 && r > g * 1.25f && r > b * 1.25f
-                      1 -> r >= 140 && g >= 110 && b < 130 && abs(r - g) < 90 && r > b * 1.3f
-                      else -> r >= 120 && b >= 110 && g < r * 0.85f && g < b * 0.95f
+                      0 -> r >= 115 && r - g >= 35 && r - b >= 35
+                      1 -> r >= 120 && g >= 90 && r - b >= 40 && g - b >= 30 && abs(r - g) <= 90
+                      else -> r >= 115 && b >= 100 && r - g >= 30 && b - g >= 30
                   }
               }
 
@@ -788,14 +876,17 @@ workflows:
                   val out = ArrayList<PBox>()
                   val total = w * h
                   val markerPx = 46f * resources.displayMetrics.density * w / max(1, screenW)
-                  val maskR = markerPx * 0.85f
+                  val maskR = markerPx * 1.15f
                   val maskR2 = maskR * maskR
                   val maskX = fireRx * w
                   val maskY = fireRy * h
                   val useMask = cfgShowFire
+                  var red = 0
 
                   for (i in 0 until total) {
-                      if (visited[i] || !isTargetColor(pixels[i])) continue
+                      if (!isTargetColor(pixels[i])) continue
+                      red++
+                      if (visited[i]) continue
                       val ix = i % w
                       val iy = i / w
                       if (useMask) {
@@ -837,11 +928,12 @@ workflows:
                       if (count >= MIN_CLUSTER) {
                           val bw = maxX - minX + 1
                           val bh = maxY - minY + 1
-                          if (bw in 3..(w / 2) && bh in 5..(h * 9 / 10)) {
+                          if (bw in 2..(w / 2) && bh in 4..(h * 9 / 10)) {
                               out.add(PBox(minX, minY, maxX, maxY))
                           }
                       }
                   }
+                  lastRedCount = red
                   return out
               }
 
@@ -881,17 +973,17 @@ workflows:
               }
 
               override fun onDestroy() {
+                  mainHandler.removeCallbacks(debugTick)
                   val wm = usedWm
                   try { espView?.let { wm?.removeView(it) } } catch (_: Exception) {}
                   try { menuView?.let { wm?.removeView(it) } } catch (_: Exception) {}
                   try { iconView?.let { wm?.removeView(it) } } catch (_: Exception) {}
                   try { markerView?.let { wm?.removeView(it) } } catch (_: Exception) {}
-                  espView = null; menuView = null; iconView = null; markerView = null
+                  try { debugTv?.let { wm?.removeView(it) } } catch (_: Exception) {}
+                  espView = null; menuView = null; iconView = null; markerView = null; debugTv = null
                   overlaysAdded = false
                   processingThread?.quitSafely()
-                  virtualDisplay?.release()
-                  imageReader?.close()
-                  projection?.stop()
+                  releaseProjection()
                   super.onDestroy()
               }
           }
