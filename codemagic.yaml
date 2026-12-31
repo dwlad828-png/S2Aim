@@ -108,6 +108,7 @@ workflows:
           package com.s2vision
 
           import android.accessibilityservice.AccessibilityService
+          import android.accessibilityservice.AccessibilityServiceInfo
           import android.accessibilityservice.GestureDescription
           import android.app.*
           import android.content.Context
@@ -132,7 +133,6 @@ workflows:
           import android.view.*
           import android.view.accessibility.AccessibilityEvent
           import android.view.accessibility.AccessibilityManager
-          import android.view.accessibility.AccessibilityServiceInfo
           import android.widget.*
           import kotlin.math.*
 
@@ -732,24 +732,30 @@ workflows:
                       text = "Test tap marker"
                       setOnClickListener {
                           val acc = S2Accessibility.instance
-                          if (acc == null) { toast("ACC OFF — включи Accessibility"); return@setOnClickListener }
-                          val fx = (fireRx * screenW).coerceIn(4f, screenW - 4f)
-                          val fy = (fireRy * screenH).coerceIn(4f, screenH - 4f)
-                          rippleX = fx; rippleY = fy; rippleUntil = SystemClock.elapsedRealtime() + 600
-                          espView?.postInvalidate()
-                          acc.tap(fx, fy, 60L) { ok -> toast(if (ok) "TAP OK" else "TAP FAIL/CANCELLED") }
+                          if (acc == null) {
+                              toast("ACC OFF — включи Accessibility")
+                          } else {
+                              val fx = (fireRx * screenW).coerceIn(4f, screenW - 4f)
+                              val fy = (fireRy * screenH).coerceIn(4f, screenH - 4f)
+                              rippleX = fx; rippleY = fy; rippleUntil = SystemClock.elapsedRealtime() + 600
+                              espView?.postInvalidate()
+                              acc.tap(fx, fy, 60L) { ok -> toast(if (ok) "TAP OK" else "TAP FAIL/CANCELLED") }
+                          }
                       }
                   })
                   root.addView(Button(this).apply {
                       text = "Test swipe"
                       setOnClickListener {
                           val acc = S2Accessibility.instance
-                          if (acc == null) { toast("ACC OFF — включи Accessibility"); return@setOnClickListener }
-                          rippleX = screenW / 2f + 250f; rippleY = screenH / 2f
-                          rippleUntil = SystemClock.elapsedRealtime() + 600
-                          espView?.postInvalidate()
-                          acc.swipe(screenW / 2f, screenH / 2f, screenW / 2f + 250f, screenH / 2f, 200L) { ok ->
-                              toast(if (ok) "SWIPE OK" else "SWIPE FAIL/CANCELLED")
+                          if (acc == null) {
+                              toast("ACC OFF — включи Accessibility")
+                          } else {
+                              rippleX = screenW / 2f + 250f; rippleY = screenH / 2f
+                              rippleUntil = SystemClock.elapsedRealtime() + 600
+                              espView?.postInvalidate()
+                              acc.swipe(screenW / 2f, screenH / 2f, screenW / 2f + 250f, screenH / 2f, 200L) { ok ->
+                                  toast(if (ok) "SWIPE OK" else "SWIPE FAIL/CANCELLED")
+                              }
                           }
                       }
                   })
@@ -934,7 +940,6 @@ workflows:
                   val total = w * h
                   val density = resources.displayMetrics.density
 
-                  // mask fire marker
                   val markerDiam = 46f * density * w / max(1, screenW)
                   val markR = (markerDiam * 0.5f) * 1.35f
                   val markR2 = markR * markR
@@ -951,7 +956,6 @@ workflows:
                       }
                   }
 
-                  // mask S2 icon
                   val ilp = iconLp
                   if (ilp != null && iconSizePx > 0) {
                       val iconDiam = iconSizePx.toFloat() * w / max(1, screenW)
